@@ -1,0 +1,66 @@
+name: Build Unsigned iOS IPA
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-ipa:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode and show version
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build unsigned Release app for iphoneos
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project DongleGPS.xcodeproj \
+            -scheme DongleGPS \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=NO \
+            build | tee build/xcodebuild.log
+
+      - name: Verify app bundle & package unsigned IPA
+        run: |
+          APP_PATH="build/Build/Products/Release-iphoneos/DongleGPS.app"
+          test -d "$APP_PATH"
+          test -f "$APP_PATH/DongleGPS"
+          file "$APP_PATH/DongleGPS"
+          plutil -p "$APP_PATH/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :UISupportedExternalAccessoryProtocols" "$APP_PATH/Info.plist" | grep -q "com.gpsmock.gps"
+          /usr/libexec/PlistBuddy -c "Print :UISupportedExternalAccessoryProtocols" "$APP_PATH/Info.plist" | grep -q "com.ggdw.protocol"
+
+          rm -rf build/Payload build/DongleGPS-unsigned.ipa
+          mkdir -p build/Payload
+          cp -R "$APP_PATH" build/Payload/
+          rm -rf build/Payload/DongleGPS.app/_CodeSignature
+          (cd build && zip -qr DongleGPS-unsigned.ipa Payload)
+          ls -lh build/DongleGPS-unsigned.ipa
+          shasum -a 256 build/DongleGPS-unsigned.ipa
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DongleGPS-unsigned-ipa
+          path: build/DongleGPS-unsigned.ipa
+          retention-days: 30

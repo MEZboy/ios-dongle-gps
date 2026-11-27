@@ -1,0 +1,7 @@
+*.xcodeproj/
+*.xcworkspace/
+build/
+DerivedData/
+*.ipa
+.DS_Store
+.swiftpm/

@@ -1,0 +1,61 @@
+name: DongleGPS
+options:
+  bundleIdPrefix: com.mezboy
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    GENERATE_INFOPLIST_FILE: NO
+    CODE_SIGNING_ALLOWED: NO
+    CODE_SIGNING_REQUIRED: NO
+
+targets:
+  DongleGPS:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: Sources
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: DongleGPS
+        CFBundleName: DongleGPS
+        CFBundleIdentifier: com.mezboy.donglegps
+        CFBundleShortVersionString: "1.0.0"
+        CFBundleVersion: "1"
+        CFBundlePackageType: APPL
+        CFBundleExecutable: "$(EXECUTABLE_NAME)"
+        LSRequiresIPhoneOS: true
+        UILaunchScreen: {}
+        UIApplicationSupportsIndirectInputEvents: true
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedExternalAccessoryProtocols:
+          - com.gpsmock.gps
+          - com.ggdw.protocol
+        UIBackgroundModes:
+          - external-accessory
+          - location
+        NSLocationWhenInUseUsageDescription: "用于在地图上查看当前系统定位状态，并实时核对外设尾插定位是否生效。"
+        NSLocationAlwaysAndWhenInUseUsageDescription: "用于在后台持续向已连接的 GPS 尾插外设发送 NMEA 定位流。"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mezboy.donglegps
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        INFOPLIST_FILE: Info.plist
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
+    dependencies:
+      - sdk: ExternalAccessory.framework
+      - sdk: CoreLocation.framework
+      - sdk: MapKit.framework
