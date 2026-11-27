@@ -34,6 +34,7 @@ targets:
         CFBundlePackageType: APPL
         CFBundleExecutable: "$(EXECUTABLE_NAME)"
         LSRequiresIPhoneOS: true
+        UIRequiresFullScreen: true
         UILaunchScreen: {}
         UIApplicationSupportsIndirectInputEvents: true
         UISupportedInterfaceOrientations:

@@ -26,6 +26,7 @@ jobs:
       - name: Build unsigned Release app for iphoneos
         run: |
           set -o pipefail
+          mkdir -p build
           xcodebuild \
             -project DongleGPS.xcodeproj \
             -scheme DongleGPS \
