@@ -151,7 +151,7 @@ private struct ControlTabView: View {
                     let km = dist / 1000.0
                     let overLimit = dist > 15_000.0
                     Text(overLimit
-                         ? String(format: "距当前定位 %.1f km (>15km 校验门: 需保持发送+飞行模式+关Wi-Fi+定位服务关5秒再开)", km)
+                         ? String(format: "距当前定位 %.1f km (>15km 校验门: 保持发送+飞行模式+关Wi-Fi+定位服务关15~30秒再开)", km)
                          : String(format: "距当前定位 %.2f km (≤15km 可直接生效)", km))
                         .font(.caption2.bold())
                         .foregroundColor(overLimit ? .orange : .green)
@@ -365,29 +365,41 @@ private struct ProbeTabView: View {
                 }
 
                 Section("一键协议试探 (发往当前 EASession)") {
-                    Button(manager.isProbingGG888 ? "停止 GG888 命令扫词..." : "★ 一键扫词探测 GG888 ($...*CS\\n 共90条)") {
-                        if manager.isProbingGG888 {
+                    if manager.isProbingGG888 {
+                        Button("停止当前 GG888 深扫", role: .destructive) {
                             manager.cancelGG888Sweep()
-                        } else {
-                            manager.runGG888ProtocolSweep()
                         }
+                        if !manager.probeProgressText.isEmpty {
+                            Text(manager.probeProgressText)
+                                .font(.caption.monospacedDigit())
+                                .foregroundColor(.blue)
+                        }
+                    } else {
+                        Button("★ 1. 核心深扫 GG888 (非$帧头/变体/词典/单字符 ~55秒)") {
+                            manager.runGG888DeepSweep(mode: .fullCore)
+                        }
+                        .foregroundColor(.blue)
+                        Button("★ 2. 穷举双字母 $AA..$ZZ (无参+带坐标 共1352条 ~80秒)") {
+                            manager.runGG888DeepSweep(mode: .twoLetterAll)
+                        }
+                        .foregroundColor(.purple)
                     }
-                    .foregroundColor(manager.isProbingGG888 ? .red : .blue)
                     if !manager.probeSummary.isEmpty {
                         Text(manager.probeSummary)
                             .font(.caption2.monospaced())
-                            .foregroundColor(.orange)
+                            .foregroundColor(manager.probeHitCount > 0 ? .green : .orange)
+                            .textSelection(.enabled)
                     }
-                    Button("1. 发一对当前坐标 $GPGGA + $GPRMC") {
+                    Button("发一对当前坐标 $GPGGA + $GPRMC") {
                         manager.sendOneNMEAPair()
                     }
-                    Button("2. 发纯文本 lat,lon + CRLF") {
+                    Button("发纯文本 lat,lon + CRLF") {
                         manager.sendRawText(String(format: "%.6f,%.6f\r\n", manager.targetWgsLat, manager.targetWgsLon))
                     }
-                    Button("3. 发纯文本 lon,lat + CRLF") {
+                    Button("发纯文本 lon,lat + CRLF") {
                         manager.sendRawText(String(format: "%.6f,%.6f\r\n", manager.targetWgsLon, manager.targetWgsLat))
                     }
-                    Button("4. 发 JSON 坐标") {
+                    Button("发 JSON 坐标") {
                         manager.sendRawText(String(format: "{\"lat\":%.6f,\"lon\":%.6f}\r\n", manager.targetWgsLat, manager.targetWgsLon))
                     }
                 }

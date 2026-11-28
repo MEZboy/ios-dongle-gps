@@ -2,6 +2,7 @@ import Foundation
 import ExternalAccessory
 import CoreLocation
 import Combine
+import UIKit
 
 struct SavedSpot: Codable, Identifiable, Equatable {
     var id: UUID = UUID()
@@ -16,6 +17,17 @@ struct TrafficLogEntry: Identifiable {
     let direction: String // "TX", "RX", "SYS"
     let summary: String
     let hex: String
+}
+
+private struct ProbeItem {
+    let label: String
+    let payload: Data
+    let expectsDollarErr: Bool
+}
+
+enum GG888SweepMode {
+    case fullCore        // Group 1 + 2 + 3A: non-$ 256 first bytes, binary/AT, $ variants, extended dict, 1-char
+    case twoLetterAll    // Group 3B + 3C: $AA..$ZZ bare and with coordinates
 }
 
 /// Manages ExternalAccessory EASession streaming (Phantom GPS & GG888) and live CoreLocation feedback.
@@ -58,16 +70,28 @@ final class AccessoryGPSManager: NSObject, ObservableObject {
     @Published var logs: [TrafficLogEntry] = []
     @Published var favorites: [SavedSpot] = []
     @Published var isProbingGG888: Bool = false
+    @Published var probeProgressText: String = ""
     @Published var probeSummary: String = ""
+    @Published var probeHitCount: Int = 0
 
     private var session: EASession?
     private var txQueue: [Data] = []
     private var injectTimer: Timer?
     private var paceTimer: Timer?
     private var pendingSecondPacket: Data?
-    private var probeWorkItems: [DispatchWorkItem] = []
-    private var lastSentProbeBody: String = ""
+    private var probeQueue: [ProbeItem] = []
+    private var probeIndex: Int = 0
+    private var probeCurrentItem: ProbeItem?
+    private var probeCurrentRxBuffer = Data()
+    private var probeTimeoutTimer: Timer?
+    private var probeSettleTimer: Timer?
+    private var probeNextTimer: Timer?
+    private var probeErrCount: Int = 0
+    private var probeSilentNonDollarCount: Int = 0
     private var probeInterestingHits: [String] = []
+    private var probeDollarSilentHits: [String] = []
+    private var probeGroupTitle: String = ""
+    private var probeStartTime: Date = Date()
     private let locationManager = CLLocationManager()
     private let favoritesKey = "donglegps.favorites.v1"
 
@@ -391,7 +415,6 @@ final class AccessoryGPSManager: NSObject, ObservableObject {
             return
         }
         guard let data = text.data(using: .utf8), !data.isEmpty else { return }
-        lastSentProbeBody = text.trimmingCharacters(in: .whitespacesAndNewlines)
         enqueueWrite(data, logLabel: "ASCII(\(data.count)B): \(text.replacingOccurrences(of: "\r", with: "\\r").replacingOccurrences(of: "\n", with: "\\n"))")
     }
 
@@ -402,147 +425,411 @@ final class AccessoryGPSManager: NSObject, ObservableObject {
         sendRawText(frame)
     }
 
-    /// Runs a structured sweep of LF-only NMEA and `$<VERB>*<CS>\n` candidates against GG888 (`com.ggdw.protocol`).
-    /// Any response other than `$ERR*45\n` is highlighted in `probeSummary`.
-    func runGG888ProtocolSweep() {
+    /// Runs a serialized RX-driven high-speed deep sweep against GG888 (`com.ggdw.protocol`).
+    /// Eliminates iOS `asyncAfter` timer coalescing packet drops and false-positive `$ERR*45` coalescing hits.
+    func runGG888DeepSweep(mode: GG888SweepMode) {
         cancelGG888Sweep()
         guard isSessionOpen else {
-            appendLog(direction: "SYS", summary: "无法扫词: 请先连接 com.ggdw.protocol", data: nil)
+            appendLog(direction: "SYS", summary: "无法深扫: 请先连接 com.ggdw.protocol", data: nil)
             return
         }
         stopInjection()
-        isProbingGG888 = true
-        probeInterestingHits.removeAll()
-        probeSummary = "正在探测 GG888 命令集..."
 
+        let items = buildProbeItems(for: mode)
+        probeQueue = items
+        probeIndex = 0
+        probeCurrentItem = nil
+        probeCurrentRxBuffer = Data()
+        probeErrCount = 0
+        probeSilentNonDollarCount = 0
+        probeInterestingHits.removeAll()
+        probeDollarSilentHits.removeAll()
+        probeHitCount = 0
+        probeStartTime = Date()
+        probeGroupTitle = (mode == .fullCore) ? "核心深扫(帧头/变体/词典/单字符)" : "双字母穷举($AA..$ZZ 无参+坐标)"
+        isProbingGG888 = true
+        probeProgressText = "\(probeGroupTitle): 0 / \(items.count)"
+        probeSummary = "正在串行扫描 (\(items.count) 条，RX 驱动无丢包)..."
+        DispatchQueue.main.async { UIApplication.shared.isIdleTimerDisabled = true }
+
+        appendLog(direction: "SYS", summary: "开始 GG888 \(probeGroupTitle)，共 \(items.count) 条 (RX驱动串行，无定时器合并)", data: nil)
+        sendNextProbeItem()
+    }
+
+    private func buildProbeItems(for mode: GG888SweepMode) -> [ProbeItem] {
+        var items: [ProbeItem] = []
+        var seenPayloads = Set<Data>()
+
+        func add(_ label: String, data: Data, expectsDollarErr: Bool) {
+            guard !data.isEmpty, !seenPayloads.contains(data) else { return }
+            seenPayloads.insert(data)
+            items.append(ProbeItem(label: label, payload: data, expectsDollarErr: expectsDollarErr))
+        }
+
+        func addAscii(_ label: String, text: String, expectsDollarErr: Bool) {
+            if let d = text.data(using: .utf8) {
+                add(label, data: d, expectsDollarErr: expectsDollarErr)
+            }
+        }
+
+        func addDollar(_ body: String, term: String = "\n", style: NMEAGenerator.ChecksumStyle = .uppercase) {
+            let frame = NMEAGenerator.wrapSentence(body: body, checksumStyle: style, terminator: term)
+            let termTag: String
+            switch term {
+            case "\n": termTag = ""
+            case "\r\n": termTag = "[CRLF]"
+            case "\r": termTag = "[CR]"
+            case "\0": termTag = "[NUL]"
+            case "": termTag = "[NONE]"
+            default: termTag = "[T]"
+            }
+            let styleTag = (style == .lowercase) ? "[lc]" : ""
+            addAscii("\(frame.trimmingCharacters(in: CharacterSet(charactersIn: "\r\n\0")))\(termTag)\(styleTag)", text: frame, expectsDollarErr: true)
+        }
+
+        let posix = Locale(identifier: "en_US_POSIX")
         let lat = targetWgsLat
         let lon = targetWgsLon
-        let latStr = String(format: "%.6f", locale: Locale(identifier: "en_US_POSIX"), lat)
-        let lonStr = String(format: "%.6f", locale: Locale(identifier: "en_US_POSIX"), lon)
+        let latStr = String(format: "%.6f", locale: posix, lat)
+        let lonStr = String(format: "%.6f", locale: posix, lon)
+        let latInt = Int(llround(lat * 1_000_000.0))
+        let lonInt = Int(llround(lon * 1_000_000.0))
         let coords = NMEAGenerator.formatCoordinate(latitude: lat, longitude: lon)
+
         let dfTime = DateFormatter()
-        dfTime.locale = Locale(identifier: "en_US_POSIX")
+        dfTime.locale = posix
         dfTime.timeZone = TimeZone(secondsFromGMT: 0)
         dfTime.dateFormat = "HHmmss"
-        let t1 = dfTime.string(from: Date()) + ".0"
+        let tBase = dfTime.string(from: Date())
+        let t1 = tBase + ".0"
+        let t2 = tBase + ".00"
         let dfDate = DateFormatter()
-        dfDate.locale = Locale(identifier: "en_US_POSIX")
+        dfDate.locale = posix
         dfDate.timeZone = TimeZone(secondsFromGMT: 0)
         dfDate.dateFormat = "ddMMyy"
         let d1 = dfDate.string(from: Date())
 
-        // Exact GG888-style GGA/RMC frames with LF-only vs CRLF vs null
-        let ggGga = "GPGGA,\(t1),\(coords.lat),\(coords.lon),1,09,0.6,18.0,M,-27.0,M,,"
-        let ggRmc = "GPRMC,\(t1),A,\(coords.lat),\(coords.lon),0.0,26.1,\(d1),0.0,E,A"
+        switch mode {
+        case .fullCore:
+            // --- Group 1A: All 255 non-'$' first bytes (0x00..0xFF excluding 0x24) ---
+            for b in 0...255 where b != 0x24 {
+                let byte = UInt8(b)
+                add(String(format: "BYTE_0x%02X", b), data: Data([byte, 0x0A]), expectsDollarErr: false)
+            }
 
-        let probes: [(String, String)] = [
-            // 1. Test LF-only, CRLF, and null-terminated standard NMEA with exact GG888 formatting
-            (ggGga, "\n"),
-            (ggRmc, "\n"),
-            (ggGga, "\r\n"),
-            (ggRmc, "\r\n"),
-            (ggGga, "\0"),
-            (ggRmc, "\0"),
-            ("GNGGA,\(t1),\(coords.lat),\(coords.lon),1,09,0.6,18.0,M,-27.0,M,,", "\n"),
-            ("GNRMC,\(t1),A,\(coords.lat),\(coords.lon),0.0,26.1,\(d1),0.0,E,A", "\n"),
-            ("GPGLL,\(coords.lat),\(coords.lon),\(t1),A,A", "\n"),
-            // 2. Info / status / handshake verbs
-            ("VER", "\n"), ("VERSION", "\n"), ("INFO", "\n"), ("GET", "\n"),
-            ("READ", "\n"), ("STATUS", "\n"), ("STAT", "\n"), ("ID", "\n"),
-            ("SN", "\n"), ("PING", "\n"), ("HELP", "\n"), ("TEST", "\n"),
-            ("QUERY", "\n"), ("CFG", "\n"), ("MODE", "\n"), ("TIME", "\n"),
-            ("START", "\n"), ("STOP", "\n"), ("RESET", "\n"), ("OK", "\n"),
-            ("GG", "\n"), ("GGDW", "\n"), ("GGVER", "\n"), ("GGINFO", "\n"), ("GGGET", "\n"),
-            ("GPS", "\n"), ("LOC", "\n"), ("POS", "\n"),
-            ("V", "\n"), ("Q", "\n"), ("I", "\n"), ("R", "\n"), ("S", "\n"), ("G", "\n"),
-            // 3. Coordinate set commands (decimal lat,lon / lon,lat / NMEA)
-            ("SET,\(latStr),\(lonStr)", "\n"),
-            ("SET,\(lonStr),\(latStr)", "\n"),
-            ("SET,1,\(latStr),\(lonStr)", "\n"),
-            ("SET,\(coords.lat),\(coords.lon)", "\n"),
-            ("GPS,\(latStr),\(lonStr)", "\n"),
-            ("GPS,\(lonStr),\(latStr)", "\n"),
-            ("GPS,1,\(latStr),\(lonStr)", "\n"),
-            ("LOC,\(latStr),\(lonStr)", "\n"),
-            ("LOC,\(lonStr),\(latStr)", "\n"),
-            ("POS,\(latStr),\(lonStr)", "\n"),
-            ("POS,\(lonStr),\(latStr)", "\n"),
-            ("GG,\(latStr),\(lonStr)", "\n"),
-            ("GGDW,\(latStr),\(lonStr)", "\n"),
-            ("GGDW,\(lonStr),\(latStr)", "\n"),
-            ("GGSET,\(latStr),\(lonStr)", "\n"),
-            ("GGLOC,\(latStr),\(lonStr)", "\n"),
-            ("GGPOS,\(latStr),\(lonStr)", "\n"),
-            ("GGGPS,\(latStr),\(lonStr)", "\n"),
-            ("GPSET,\(latStr),\(lonStr)", "\n"),
-            ("GPLOC,\(latStr),\(lonStr)", "\n"),
-            ("PGG,\(latStr),\(lonStr)", "\n"),
-            ("PGPS,\(latStr),\(lonStr)", "\n"),
-            ("PGGA,\(coords.lat),\(coords.lon)", "\n"),
-            ("SETGPS,\(latStr),\(lonStr)", "\n"),
-            ("SETLOC,\(latStr),\(lonStr)", "\n"),
-            ("SETPOS,\(latStr),\(lonStr)", "\n"),
-            ("FIX,\(latStr),\(lonStr)", "\n"),
-            ("MOCK,\(latStr),\(lonStr)", "\n"),
-            ("SIM,\(latStr),\(lonStr)", "\n"),
-            ("GOTO,\(latStr),\(lonStr)", "\n"),
-            ("MOVE,\(latStr),\(lonStr)", "\n"),
-            ("JUMP,\(latStr),\(lonStr)", "\n"),
-            ("POINT,\(latStr),\(lonStr)", "\n"),
-            ("COORD,\(latStr),\(lonStr)", "\n"),
-            ("SAVE,\(latStr),\(lonStr)", "\n"),
-            ("WRITE,\(latStr),\(lonStr)", "\n"),
-            ("DATA,\(latStr),\(lonStr)", "\n"),
-            ("S,\(latStr),\(lonStr)", "\n"),
-            ("G,\(latStr),\(lonStr)", "\n"),
-            ("L,\(latStr),\(lonStr)", "\n"),
-            ("P,\(latStr),\(lonStr)", "\n"),
-            // 4. Chinese pinyin command abbreviations (ggdw = 果果定位)
-            ("DW,\(latStr),\(lonStr)", "\n"),
-            ("DW,\(lonStr),\(latStr)", "\n"),
-            ("ZB,\(latStr),\(lonStr)", "\n"),
-            ("JW,\(latStr),\(lonStr)", "\n"),
-            ("SZ,\(latStr),\(lonStr)", "\n"),
-            ("CX", "\n"),
-            ("BB", "\n"),
-            // 5. Lowercase verbs + key=value style
-            ("set,\(latStr),\(lonStr)", "\n"),
-            ("gps,\(latStr),\(lonStr)", "\n"),
-            ("loc,\(latStr),\(lonStr)", "\n"),
-            ("ver", "\n"),
-            ("get", "\n"),
-            ("LAT=\(latStr),LON=\(lonStr)", "\n"),
-            ("GGA,\(coords.lat),\(coords.lon)", "\n"),
-            ("RMC,\(coords.lat),\(coords.lon)", "\n"),
-        ]
+            // --- Group 1B: Non-'$' ASCII / AT / Binary sync headers ---
+            let nonDollarAscii: [String] = [
+                "AT\r\n", "AT\n", "ATI\r\n", "AT+VER\r\n", "AT+INFO\r\n", "AT+GPS?\r\n",
+                "AT+LOC?\r\n", "AT+CGPSINFO\r\n", "AT+SET=\(latStr),\(lonStr)\r\n",
+                "+++", "?\r\n", "help\r\n", "ver\r\n", "info\r\n", "status\r\n",
+                "#SET,\(latStr),\(lonStr)\n", "@SET,\(latStr),\(lonStr)\n",
+                "!SET,\(latStr),\(lonStr)\n", ">SET,\(latStr),\(lonStr)\n",
+                ":SET,\(latStr),\(lonStr)\n", "*SET,\(latStr),\(lonStr)\n",
+                "GG,\(latStr),\(lonStr)\n", "GGDW,\(latStr),\(lonStr)\n",
+                "GPS,\(latStr),\(lonStr)\n", "SET,\(latStr),\(lonStr)\n",
+                "LOC,\(latStr),\(lonStr)\n", "DW,\(latStr),\(lonStr)\n",
+                "\(latStr),\(lonStr)\n", "\(lonStr),\(latStr)\n",
+            ]
+            for s in nonDollarAscii {
+                addAscii(s.replacingOccurrences(of: "\r", with: "\\r").replacingOccurrences(of: "\n", with: "\\n"), text: s, expectsDollarErr: false)
+            }
 
-        appendLog(direction: "SYS", summary: "开始 GG888 命令扫词，共 \(probes.count) 条 (每条间隔 160ms)", data: nil)
+            let binaryHeaders: [(String, [UInt8])] = [
+                ("BIN_AA55_00", [0xAA, 0x55, 0x00, 0x00]),
+                ("BIN_AA55_01", [0xAA, 0x55, 0x01, 0x00]),
+                ("BIN_55AA_00", [0x55, 0xAA, 0x00, 0x00]),
+                ("BIN_55AA_01", [0x55, 0xAA, 0x01, 0x00]),
+                ("BIN_A55A_00", [0xA5, 0x5A, 0x00, 0x00]),
+                ("BIN_5AA5_00", [0x5A, 0xA5, 0x00, 0x00]),
+                ("BIN_FF55_IAP", [0xFF, 0x55, 0x02, 0x00, 0x00, 0xFE]),
+                ("BIN_FE01", [0xFE, 0x01, 0x00, 0x01]),
+                ("BIN_7E01", [0x7E, 0x01, 0x00, 0x7E]),
+                ("BIN_STX_ETX", [0x02, 0x00, 0x03]),
+                ("BIN_UBX_MONVER", [0xB5, 0x62, 0x0A, 0x04, 0x00, 0x00, 0x0E, 0x34]),
+                ("BIN_SIRF_VER", [0xA0, 0xA2, 0x00, 0x01, 0x84, 0x00, 0x84, 0xB0, 0xB3]),
+                ("BIN_SKYTRAQ_VER", [0xA0, 0xA1, 0x00, 0x02, 0x02, 0x01, 0x03, 0x0D, 0x0A]),
+            ]
+            for (name, bytes) in binaryHeaders {
+                add(name, data: Data(bytes), expectsDollarErr: false)
+            }
 
-        for (index, item) in probes.enumerated() {
-            let work = DispatchWorkItem { [weak self] in
-                guard let self = self, self.isProbingGG888, self.isSessionOpen else { return }
-                self.sendNMEACommand(body: item.0, terminator: item.1, uppercaseChecksum: true)
-                if index == probes.count - 1 {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                        self.isProbingGG888 = false
-                        if self.probeInterestingHits.isEmpty {
-                            self.probeSummary = "扫词完成 (\(probes.count)条): 全部返回 $ERR*45 或无应答"
-                        } else {
-                            self.probeSummary = "命中 \(self.probeInterestingHits.count) 条非ERR应答:\n" + self.probeInterestingHits.joined(separator: "\n")
-                        }
-                        self.appendLog(direction: "SYS", summary: self.probeSummary, data: nil)
-                    }
+            // --- Group 1C: '$' framing, checksum, terminator & separator variants ---
+            let ggGga1 = "GPGGA,\(t1),\(coords.lat),\(coords.lon),1,09,0.6,18.0,M,-27.0,M,,"
+            let ggGga2 = "GPGGA,\(t2),\(coords.lat),\(coords.lon),1,09,0.6,18.0,M,-27.0,M,,"
+            let ggGga0 = "GPGGA,\(tBase),\(coords.lat),\(coords.lon),1,09,0.6,18.0,M,-27.0,M,,"
+            let ggRmc1 = "GPRMC,\(t1),A,\(coords.lat),\(coords.lon),0.0,26.1,\(d1),0.0,E,A"
+            let ggRmc2 = "GPRMC,\(t2),A,\(coords.lat),\(coords.lon),0.0,26.1,\(d1),0.0,E,A"
+
+            for body in [ggGga1, ggRmc1, "VER", "SET,\(latStr),\(lonStr)"] {
+                // Lowercase XOR, CR-only, no-terminator
+                addDollar(body, term: "\n", style: .lowercase)
+                addDollar(body, term: "\r\n", style: .lowercase)
+                addDollar(body, term: "\r", style: .uppercase)
+                addDollar(body, term: "", style: .uppercase)
+                // XOR including '$' (0x24)
+                let csWithDollar = NMEAGenerator.checksum(for: body) ^ 0x24
+                addAscii("$\(body)*\(String(format: "%02X", csWithDollar))[XOR$]", text: "$\(body)*\(String(format: "%02X", csWithDollar))\n", expectsDollarErr: true)
+                // 8-bit SUM checksum
+                let sumCs = body.utf8.reduce(UInt8(0)) { $0 &+ $1 }
+                addAscii("$\(body)*\(String(format: "%02X", sumCs))[SUM]", text: "$\(body)*\(String(format: "%02X", sumCs))\n", expectsDollarErr: true)
+                // No checksum at all
+                addAscii("$\(body)[NOCS_LF]", text: "$\(body)\n", expectsDollarErr: true)
+                addAscii("$\(body)[NOCS_CRLF]", text: "$\(body)\r\n", expectsDollarErr: true)
+            }
+            addDollar(ggGga2, term: "\n")
+            addDollar(ggGga0, term: "\n")
+            addDollar(ggRmc2, term: "\n")
+
+            for verb in ["SET", "GPS", "LOC", "GG", "GGDW", "DW"] {
+                for sep in ["=", ":", " ", ";", "|"] {
+                    addDollar("\(verb)\(sep)\(latStr),\(lonStr)")
                 }
             }
-            probeWorkItems.append(work)
-            DispatchQueue.main.asyncAfter(deadline: .now() + Double(index) * 0.16, execute: work)
+
+            // --- Group 2A: Proprietary NMEA $P... prefixes ---
+            let propBare: [String] = [
+                "PMTK000", "PMTK605", "PUBX,00", "PUBX,04", "PSRF100", "PCAS06,0",
+                "PSTI,00", "PAIR001", "PGRM", "PGG", "PGGDW", "PGDW", "PGPS",
+                "PLOC", "PSET", "PGGA", "PRMC", "PFIX", "PMOCK", "PSIM", "PGM"
+            ]
+            for p in propBare {
+                addDollar(p)
+                addDollar("\(p),\(latStr),\(lonStr)")
+            }
+
+            // --- Group 2B: Extended verb dictionary (bare) ---
+            let bareVerbs: [String] = [
+                "VER", "VERSION", "FW", "HW", "INFO", "GET", "READ", "STATUS", "STAT", "STATE",
+                "ID", "UID", "UUID", "SN", "MAC", "DEV", "DEVICE", "MODEL", "NAME", "CHIP", "MCU",
+                "PING", "PONG", "HEART", "HB", "ALIVE", "HELLO", "HI", "OK", "ACK", "SYNC",
+                "INIT", "OPEN", "CLOSE", "START", "STOP", "RUN", "PLAY", "PAUSE", "RESUME",
+                "RESET", "RST", "REBOOT", "BOOT", "SLEEP", "WAKE", "ON", "OFF", "ENABLE", "DISABLE",
+                "EN", "DIS", "AUTH", "LOGIN", "KEY", "PWD", "PASS", "TOKEN", "SIGN", "VERIFY",
+                "CHECK", "CHK", "LIC", "ACT", "BIND", "REG", "RAND", "SEED", "HELP", "TEST",
+                "DEBUG", "DBG", "LOG", "SHOW", "LIST", "PRINT", "ECHO", "CFG", "CONF", "CONFIG",
+                "PARAM", "MODE", "RATE", "FREQ", "TIME", "DATE", "UTC", "RTC", "SAVE", "LOAD",
+                "CLEAR", "CLR", "DEL", "ERASE", "FLASH", "EEP", "OTA", "UPG", "UPDATE", "DFU",
+                "IAP", "ISP", "QUERY", "ASK", "GG", "GGDW", "GG888", "GGVER", "GGINFO", "GGGET",
+                "GGSET", "GGLOC", "GGPOS", "GGGPS", "GGRST", "GGSTOP", "GGSTART", "GPS", "GNSS",
+                "NMEA", "LOC", "POS", "FIX", "MOCK", "SIM", "FAKE", "SPOOF", "VIRTUAL", "MAP",
+                "NAV", "ROUTE", "TRACK", "WALK", "MOVE", "GOTO", "JUMP", "STEP", "HOME", "BACK",
+                "DW", "DINGWEI", "ZB", "JW", "SZ", "CX", "BB", "TZ", "KS", "QX", "CZ",
+                "BD", "GD", "GCJ", "WGS", "CMD", "CTRL", "DATA", "WRITE", "SEND", "PUSH",
+                "SET", "PUT", "ADD", "NEW", "MOD", "CHG", "CHANGE", "ALT", "SPEED", "HEAD", "DIR"
+            ]
+            for v in bareVerbs {
+                addDollar(v)
+            }
+
+            // --- Group 2C: Multi-format coordinate commands ---
+            let coordVerbs: [String] = [
+                "SET", "GPS", "LOC", "POS", "GG", "GGDW", "DW", "ZB", "JW", "SZ",
+                "FIX", "MOCK", "SIM", "GOTO", "MOVE", "JUMP", "SAVE", "WRITE", "DATA",
+                "CMD", "NMEA", "GGA", "RMC", "GLL", "PGG", "PGGDW", "PGDW", "PGPS",
+                "SETGPS", "SETLOC", "SETPOS", "GGSET", "GGLOC", "GGPOS", "GGGPS",
+                "WGS", "GCJ", "BD", "GD", "COORD", "POINT", "TARGET", "TP",
+                "set", "gps", "loc", "gg", "ggdw", "dw"
+            ]
+            for v in coordVerbs {
+                addDollar("\(v),\(latStr),\(lonStr)")
+                addDollar("\(v),\(lonStr),\(latStr)")
+                addDollar("\(v),\(coords.lat),\(coords.lon)")
+            }
+
+            for v in ["SET", "GPS", "LOC", "GG", "GGDW", "DW", "POS", "CMD"] {
+                addDollar("\(v),1,\(latStr),\(lonStr)")
+                addDollar("\(v),0,\(latStr),\(lonStr)")
+                addDollar("\(v),\(latStr),\(lonStr),35.0")
+                addDollar("\(v),\(latInt),\(lonInt)")
+                addDollar("\(v),N,\(latStr),E,\(lonStr)")
+            }
+
+            // Numeric opcodes $00..$20
+            for n in 0...20 {
+                let code = String(format: "%02d", n)
+                addDollar(code)
+                addDollar("\(code),\(latStr),\(lonStr)")
+            }
+
+            // --- Group 3A: All 36 1-char $A..$Z, $0..$9 (bare + 3 coord formats) ---
+            let oneChars = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+            for ch in oneChars {
+                let s = String(ch)
+                addDollar(s)
+                addDollar("\(s),\(latStr),\(lonStr)")
+                addDollar("\(s),\(lonStr),\(latStr)")
+                addDollar("\(s),\(coords.lat),\(coords.lon)")
+            }
+
+        case .twoLetterAll:
+            let letters = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+            // First pass: all 676 bare $AA..$ZZ
+            for a in letters {
+                for b in letters {
+                    addDollar("\(a)\(b)")
+                }
+            }
+            // Second pass: all 676 with coordinates $AA,lat,lon
+            for a in letters {
+                for b in letters {
+                    addDollar("\(a)\(b),\(latStr),\(lonStr)")
+                }
+            }
         }
+
+        return items
+    }
+
+    private func sendNextProbeItem() {
+        probeTimeoutTimer?.invalidate()
+        probeTimeoutTimer = nil
+        probeSettleTimer?.invalidate()
+        probeSettleTimer = nil
+        probeNextTimer?.invalidate()
+        probeNextTimer = nil
+
+        guard isProbingGG888, isSessionOpen else {
+            cancelGG888Sweep()
+            return
+        }
+        guard probeIndex < probeQueue.count else {
+            finishGG888Sweep()
+            return
+        }
+
+        let item = probeQueue[probeIndex]
+        probeCurrentItem = item
+        probeCurrentRxBuffer = Data()
+
+        if probeIndex % 10 == 0 || probeIndex == probeQueue.count - 1 {
+            probeProgressText = "\(probeGroupTitle): \(probeIndex + 1) / \(probeQueue.count) (命中 \(probeHitCount))"
+        }
+        if probeIndex > 0 && probeIndex % 150 == 0 {
+            appendLog(direction: "SYS", summary: "深扫进度 \(probeIndex)/\(probeQueue.count) | ERR:\(probeErrCount) 静默:\(probeSilentNonDollarCount) 命中:\(probeHitCount)", data: nil)
+        }
+
+        enqueueWrite(item.payload, logLabel: item.label, recordLog: false)
+
+        // Wait up to 140ms for '$' probes (normally respond in 30-65ms), 65ms for non-'$' probes
+        let timeoutSec: TimeInterval = item.expectsDollarErr ? 0.14 : 0.065
+        let t = Timer(timeInterval: timeoutSec, repeats: false) { [weak self] _ in
+            self?.finalizeCurrentProbeAndContinue()
+        }
+        RunLoop.main.add(t, forMode: .common)
+        probeTimeoutTimer = t
+    }
+
+    private func handleProbeRxChunk(_ data: Data) {
+        guard isProbingGG888, probeCurrentItem != nil else { return }
+        probeCurrentRxBuffer.append(data)
+        probeTimeoutTimer?.invalidate()
+        probeTimeoutTimer = nil
+
+        // Short 22ms settle window to capture multi-chunk replies before evaluating & advancing
+        probeSettleTimer?.invalidate()
+        let settle = Timer(timeInterval: 0.022, repeats: false) { [weak self] _ in
+            self?.finalizeCurrentProbeAndContinue()
+        }
+        RunLoop.main.add(settle, forMode: .common)
+        probeSettleTimer = settle
+    }
+
+    private func isOnlyStandardErr(_ data: Data) -> Bool {
+        guard !data.isEmpty else { return false }
+        let ascii = String(bytes: data.map { (32...126).contains($0) ? $0 : 10 }, encoding: .ascii) ?? ""
+        let tokens = ascii
+            .split(separator: "\n")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        guard !tokens.isEmpty else { return false }
+        return tokens.allSatisfy { $0 == "$ERR*45" }
+    }
+
+    private func finalizeCurrentProbeAndContinue() {
+        probeTimeoutTimer?.invalidate()
+        probeTimeoutTimer = nil
+        probeSettleTimer?.invalidate()
+        probeSettleTimer = nil
+
+        guard isProbingGG888, let item = probeCurrentItem else { return }
+        let rx = probeCurrentRxBuffer
+        probeCurrentItem = nil
+        probeCurrentRxBuffer = Data()
+
+        if rx.isEmpty {
+            if item.expectsDollarErr {
+                // Unexpected silence on a '$' command: record separately!
+                probeDollarSilentHits.append(item.label)
+                if probeDollarSilentHits.count <= 20 {
+                    appendLog(direction: "SYS", summary: "[静默$] TX=\(item.label) => 0B (140ms无回包)", data: item.payload)
+                }
+            } else {
+                probeSilentNonDollarCount += 1
+            }
+        } else {
+            let ascii = String(bytes: rx.map { (32...126).contains($0) ? $0 : 46 }, encoding: .ascii) ?? ""
+            let hex = rx.map { String(format: "%02X", $0) }.joined(separator: " ")
+            if item.expectsDollarErr && isOnlyStandardErr(rx) {
+                probeErrCount += 1
+            } else {
+                let hitLine = "TX=\(item.label) => RX(\(rx.count)B)=\(ascii) [\(hex)]"
+                probeInterestingHits.append(hitLine)
+                probeHitCount = probeInterestingHits.count
+                appendLog(direction: "RX", summary: "★命中! \(hitLine)", data: rx)
+                probeSummary = "实时命中 \(probeHitCount) 条:\n" + probeInterestingHits.prefix(12).joined(separator: "\n")
+            }
+        }
+
+        probeIndex += 1
+        let next = Timer(timeInterval: 0.012, repeats: false) { [weak self] _ in
+            self?.sendNextProbeItem()
+        }
+        RunLoop.main.add(next, forMode: .common)
+        probeNextTimer = next
+    }
+
+    private func finishGG888Sweep() {
+        let elapsed = Date().timeIntervalSince(probeStartTime)
+        let total = probeQueue.count
+        isProbingGG888 = false
+        DispatchQueue.main.async { UIApplication.shared.isIdleTimerDisabled = false }
+        probeProgressText = "\(probeGroupTitle): 完成 \(total)/\(total) (\(String(format: "%.1f", elapsed))s)"
+
+        var reportLines: [String] = []
+        reportLines.append("\(probeGroupTitle)完成: 共 \(total) 条，耗时 \(String(format: "%.1f", elapsed))s")
+        reportLines.append("统计: $ERR*45=\(probeErrCount) | 非$静默=\(probeSilentNonDollarCount) | 有效命中=\(probeInterestingHits.count) | $静默=\(probeDollarSilentHits.count)")
+
+        if !probeInterestingHits.isEmpty {
+            reportLines.append("--- 命中明细 ---")
+            reportLines.append(contentsOf: probeInterestingHits.prefix(30))
+        }
+        if !probeDollarSilentHits.isEmpty {
+            reportLines.append("--- $命令无回包(前20条) ---")
+            reportLines.append(probeDollarSilentHits.prefix(20).joined(separator: ", "))
+        }
+        if probeInterestingHits.isEmpty && probeDollarSilentHits.isEmpty {
+            reportLines.append("结果: 全部 $ 命令返回 $ERR*45，全部非 $ 帧头静默")
+        }
+
+        probeSummary = reportLines.joined(separator: "\n")
+        appendLog(direction: "SYS", summary: probeSummary, data: nil)
     }
 
     func cancelGG888Sweep() {
-        for w in probeWorkItems { w.cancel() }
-        probeWorkItems.removeAll()
-        isProbingGG888 = false
+        probeTimeoutTimer?.invalidate()
+        probeTimeoutTimer = nil
+        probeSettleTimer?.invalidate()
+        probeSettleTimer = nil
+        probeNextTimer?.invalidate()
+        probeNextTimer = nil
+        probeCurrentItem = nil
+        probeCurrentRxBuffer = Data()
+        probeQueue.removeAll()
+        if isProbingGG888 {
+            isProbingGG888 = false
+            DispatchQueue.main.async { UIApplication.shared.isIdleTimerDisabled = false }
+            probeProgressText = "已手动停止"
+        }
     }
 
     func sendRawHex(_ hexString: String) {
@@ -570,12 +857,14 @@ final class AccessoryGPSManager: NSObject, ObservableObject {
         enqueueWrite(data, logLabel: "HEX(\(data.count)B)")
     }
 
-    private func enqueueWrite(_ data: Data, logLabel: String) {
+    private func enqueueWrite(_ data: Data, logLabel: String, recordLog: Bool = true) {
         if txQueue.count > 16 {
             txQueue.removeFirst(txQueue.count - 8)
         }
         txQueue.append(data)
-        appendLog(direction: "TX", summary: logLabel, data: data)
+        if recordLog {
+            appendLog(direction: "TX", summary: logLabel, data: data)
+        }
         drainTxQueue()
     }
 
@@ -611,13 +900,11 @@ final class AccessoryGPSManager: NSObject, ObservableObject {
             if readCount > 0 {
                 let data = Data(buffer[0..<readCount])
                 rxByteCount += readCount
-                let ascii = String(bytes: data.map { (32...126).contains($0) ? $0 : 46 }, encoding: .ascii) ?? ""
-                appendLog(direction: "RX", summary: "收到 \(readCount)B: \(ascii)", data: data)
                 if isProbingGG888 {
-                    let trimmed = ascii.trimmingCharacters(in: CharacterSet(charactersIn: ". "))
-                    if trimmed != "$ERR*45" {
-                        probeInterestingHits.append("TX=\(lastSentProbeBody) => RX=\(ascii)")
-                    }
+                    handleProbeRxChunk(data)
+                } else {
+                    let ascii = String(bytes: data.map { (32...126).contains($0) ? $0 : 46 }, encoding: .ascii) ?? ""
+                    appendLog(direction: "RX", summary: "收到 \(readCount)B: \(ascii)", data: data)
                 }
             } else {
                 break
@@ -630,8 +917,13 @@ final class AccessoryGPSManager: NSObject, ObservableObject {
     }
 
     func exportLogText() -> String {
-        logs.map { "[\($0.timestamp)] [\($0.direction)] \($0.summary)\($0.hex.isEmpty ? "" : "\n  HEX: \($0.hex)")" }
+        var header = ""
+        if !probeSummary.isEmpty {
+            header = "=== GG888 深扫汇总 ===\n\(probeSummary)\n=====================\n"
+        }
+        let body = logs.map { "[\($0.timestamp)] [\($0.direction)] \($0.summary)\($0.hex.isEmpty ? "" : "\n  HEX: \($0.hex)")" }
             .joined(separator: "\n")
+        return header + body
     }
 
     private func appendLog(direction: String, summary: String, data: Data?) {
@@ -639,8 +931,8 @@ final class AccessoryGPSManager: NSObject, ObservableObject {
         let hex = data.map { $0.map { String(format: "%02X", $0) }.joined(separator: " ") } ?? ""
         let entry = TrafficLogEntry(timestamp: ts, direction: direction, summary: summary, hex: hex)
         logs.insert(entry, at: 0)
-        if logs.count > 200 {
-            logs.removeLast(logs.count - 200)
+        if logs.count > 400 {
+            logs.removeLast(logs.count - 400)
         }
     }
 }
