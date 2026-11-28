@@ -34,27 +34,31 @@ struct NMEAGenerator {
         return f
     }()
 
-    /// Formats decimal degrees into NMEA DDMM.MMMMMM,N/S and DDDMM.MMMMMM,E/W with safe rounding carry.
+    /// Formats decimal degrees into NMEA DDMM.MMMMMM,N/S and DDDMM.MMMMMM,E/W.
+    /// Explicitly zero-pads integer minutes to avoid NSString %09.6f space-padding bugs when minutes < 10.
     static func formatCoordinate(latitude: Double, longitude: Double) -> (lat: String, lon: String) {
         let latHem = latitude >= 0 ? "N" : "S"
         let lonHem = longitude >= 0 ? "E" : "W"
 
-        let (latDeg, latMin) = splitDegMin(abs(latitude))
-        let (lonDeg, lonMin) = splitDegMin(abs(longitude))
+        let (latDeg, latMinInt, latMinFrac) = splitDegMinParts(abs(latitude))
+        let (lonDeg, lonMinInt, lonMinFrac) = splitDegMinParts(abs(longitude))
 
-        let latStr = String(format: "%02d%09.6f,%@", locale: posixLocale, latDeg, latMin, latHem)
-        let lonStr = String(format: "%03d%09.6f,%@", locale: posixLocale, lonDeg, lonMin, lonHem)
+        let latStr = String(format: "%02d%02d.%06d,%@", locale: posixLocale, latDeg, latMinInt, latMinFrac, latHem)
+        let lonStr = String(format: "%03d%02d.%06d,%@", locale: posixLocale, lonDeg, lonMinInt, lonMinFrac, lonHem)
         return (latStr, lonStr)
     }
 
-    private static func splitDegMin(_ absValue: Double) -> (Int, Double) {
+    private static func splitDegMinParts(_ absValue: Double) -> (Int, Int, Int) {
         var deg = Int(floor(absValue))
-        var minutes = (absValue - Double(deg)) * 60.0
-        if minutes >= 59.9999995 {
+        let totalMinutes = (absValue - Double(deg)) * 60.0
+        var scaled = Int(llround(totalMinutes * 1_000_000.0))
+        if scaled >= 60_000_000 {
             deg += 1
-            minutes = 0.0
+            scaled = 0
         }
-        return (deg, minutes)
+        let minInt = scaled / 1_000_000
+        let minFrac = scaled % 1_000_000
+        return (deg, minInt, minFrac)
     }
 
     static func checksum(for body: String) -> UInt8 {

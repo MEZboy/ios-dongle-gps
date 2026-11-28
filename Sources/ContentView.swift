@@ -147,6 +147,15 @@ private struct ControlTabView: View {
                 Text("更新时间: \(manager.liveTimestamp)  权限: \(manager.locationAuthStatus)")
                     .font(.caption2)
                     .foregroundColor(.secondary)
+                if let dist = manager.distanceToLiveMeters {
+                    let km = dist / 1000.0
+                    let overLimit = dist > 15_000.0
+                    Text(overLimit
+                         ? String(format: "距当前定位 %.1f km (>15km 校验门: 需保持发送+飞行模式+关Wi-Fi+定位服务关5秒再开)", km)
+                         : String(format: "距当前定位 %.2f km (≤15km 可直接生效)", km))
+                        .font(.caption2.bold())
+                        .foregroundColor(overLimit ? .orange : .green)
+                }
             } else {
                 Text("等待定位回调... 权限: \(manager.locationAuthStatus)")
                     .font(.caption)
@@ -356,6 +365,19 @@ private struct ProbeTabView: View {
                 }
 
                 Section("一键协议试探 (发往当前 EASession)") {
+                    Button(manager.isProbingGG888 ? "停止 GG888 命令扫词..." : "★ 一键扫词探测 GG888 ($...*CS\\n 共90条)") {
+                        if manager.isProbingGG888 {
+                            manager.cancelGG888Sweep()
+                        } else {
+                            manager.runGG888ProtocolSweep()
+                        }
+                    }
+                    .foregroundColor(manager.isProbingGG888 ? .red : .blue)
+                    if !manager.probeSummary.isEmpty {
+                        Text(manager.probeSummary)
+                            .font(.caption2.monospaced())
+                            .foregroundColor(.orange)
+                    }
                     Button("1. 发一对当前坐标 $GPGGA + $GPRMC") {
                         manager.sendOneNMEAPair()
                     }
@@ -370,13 +392,23 @@ private struct ProbeTabView: View {
                     }
                 }
 
-                Section("自定义发送 (ASCII / HEX)") {
+                Section("自定义发送 ($自动校验 / ASCII / HEX)") {
                     HStack {
-                        TextField("输入文本（自动附带 \\r\\n）", text: $customAscii)
+                        TextField("输入 $命令正文（如 VER 或 SET,39.9,116.4）", text: $customAscii)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
-                        Button("发送") {
+                        Button("算$校验发") {
+                            manager.sendNMEACommand(body: customAscii, terminator: "\n", uppercaseChecksum: true)
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                    HStack {
+                        Button("原文+CRLF发") {
                             manager.sendRawText(customAscii + "\r\n")
+                        }
+                        .buttonStyle(.bordered)
+                        Button("原文+LF发") {
+                            manager.sendRawText(customAscii + "\n")
                         }
                         .buttonStyle(.bordered)
                     }
